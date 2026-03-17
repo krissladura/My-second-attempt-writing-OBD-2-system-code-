@@ -1,0 +1,800 @@
+"""
+OBD-2 System v2 – Advanced ELM327 Communication & Diagnostic Module
+
+Builds on the base OBD-2 stack with:
+- Auto-baud and connection health checks
+- Full PID metadata (names, categories, min/max)
+- Supported-PID discovery and readiness status
+- Pending/permanent DTCs, freeze frame, DTC descriptions
+- VIN and calibration ID (Mode 09)
+- Buffered live stream with optional async support
+- Session logging and optional software simulator (no hardware)
+
+Dependencies: pyserial (pip install pyserial)
+"""
+
+from __future__ import annotations
+
+import re
+import time
+import threading
+import logging
+from enum import Enum, auto
+from typing import Optional, Callable, Dict, Any, List, Iterator, Tuple
+from dataclasses import dataclass, field
+from collections import deque
+
+try:
+    import serial
+    import serial.tools.list_ports
+except ImportError:
+    serial = None  # type: ignore
+
+
+# -----------------------------------------------------------------------------
+# Logging
+# -----------------------------------------------------------------------------
+_log = logging.getLogger("OBD2.v2")
+
+
+# =============================================================================
+# Step 1 (Advanced): Serial Layer – Auto-baud, Retry, Health
+# =============================================================================
+
+class SerialConnectionV2:
+    """
+    Enhanced serial connection: optional auto-baud, retry on send/receive,
+    and periodic health check to detect dropped connections.
+    """
+
+    BAUDRATES = (38400, 9600, 115200, 57600, 19200)
+    DEFAULT_TIMEOUT_SEC = 5.0
+    READ_INTERVAL_SEC = 0.05
+    ELM_PROMPT = ">"
+    HEALTH_CHECK_INTERVAL_SEC = 30.0
+
+    def __init__(
+        self,
+        port: Optional[str] = None,
+        baudrate: Optional[int] = None,
+        timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+        auto_baud: bool = True,
+    ) -> None:
+        if serial is None:
+            raise RuntimeError("pyserial required: pip install pyserial")
+        self.port = port
+        self._baudrate = baudrate or self.BAUDRATES[0]
+        self.timeout_sec = timeout_sec
+        self.auto_baud = auto_baud
+        self._serial: Optional[serial.Serial] = None
+        self._last_health_check = 0.0
+
+    @property
+    def baudrate(self) -> int:
+        return self._baudrate
+
+    def connect(self, port: Optional[str] = None) -> bool:
+        target = port or self.port
+        if not target:
+            raise ValueError("No port specified")
+        if not self.auto_baud:
+            return self._try_connect(target, self._baudrate)
+        for br in self.BAUDRATES:
+            if self._try_connect(target, br):
+                self._baudrate = br
+                _log.info("Connected at %s @ %d baud", target, br)
+                return True
+        return False
+
+    def _try_connect(self, port: str, baudrate: int) -> bool:
+        try:
+            if self._serial and self._serial.is_open:
+                self._serial.close()
+            self._serial = serial.Serial(
+                port=port,
+                baudrate=baudrate,
+                timeout=0.1,
+                write_timeout=1.0,
+            )
+            time.sleep(0.5)
+            self._serial.reset_input_buffer()
+            self._serial.reset_output_buffer()
+            self.port = port
+            self._baudrate = baudrate
+            return True
+        except Exception:
+            return False
+
+    def disconnect(self) -> None:
+        if self._serial and self._serial.is_open:
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+            self._serial = None
+
+    @property
+    def is_connected(self) -> bool:
+        return self._serial is not None and self._serial.is_open
+
+    def send(self, command: str) -> None:
+        if not self._serial or not self._serial.is_open:
+            raise RuntimeError("Serial port not open")
+        line = command.strip() + "\r"
+        self._serial.write(line.encode("ascii"))
+        self._serial.flush()
+
+    def receive(self, timeout_override: Optional[float] = None) -> str:
+        if not self._serial or not self._serial.is_open:
+            raise RuntimeError("Serial port not open")
+        timeout = timeout_override if timeout_override is not None else self.timeout_sec
+        start = time.monotonic()
+        chunks: List[str] = []
+        while (time.monotonic() - start) < timeout:
+            if self._serial.in_waiting:
+                data = self._serial.read(self._serial.in_waiting)
+                text = data.decode("ascii", errors="replace")
+                chunks.append(text)
+                if self.ELM_PROMPT in text:
+                    break
+            else:
+                time.sleep(self.READ_INTERVAL_SEC)
+        raw = "".join(chunks).replace(self.ELM_PROMPT, "").strip()
+        return raw
+
+    def send_and_receive(
+        self,
+        command: str,
+        timeout_override: Optional[float] = None,
+        retries: int = 2,
+    ) -> str:
+        last_error: Optional[Exception] = None
+        for attempt in range(retries + 1):
+            try:
+                self.send(command)
+                return self.receive(timeout_override=timeout_override)
+            except Exception as e:
+                last_error = e
+                if attempt < retries:
+                    time.sleep(0.2)
+        raise last_error or RuntimeError("send_and_receive failed")
+
+    def health_check(self) -> bool:
+        """Send ATI and verify response. Throttled to avoid flooding."""
+        now = time.monotonic()
+        if now - self._last_health_check < self.HEALTH_CHECK_INTERVAL_SEC:
+            return True
+        self._last_health_check = now
+        try:
+            r = self.send_and_receive("ATI", timeout_override=2.0)
+            return bool(r.strip())
+        except Exception:
+            return False
+
+    @staticmethod
+    def list_ports() -> List[Tuple[str, str]]:
+        """Return list of (device, description) for UI."""
+        if serial is None:
+            return []
+        return [(p.device, p.description or p.device) for p in serial.tools.list_ports.comports()]
+
+
+# =============================================================================
+# Step 2: Protocol & Init (reuse concepts, extended)
+# =============================================================================
+
+class Protocol(Enum):
+    AUTO = 0
+    SAE_J1850_PWM = 1
+    SAE_J1850_VPW = 2
+    ISO_9141_2 = 3
+    ISO_14230_4_KWP = 4
+    ISO_14230_4_KWP_FAST = 5
+    ISO_15765_4_CAN_11BIT_500K = 6
+    ISO_15765_4_CAN_29BIT_500K = 7
+    ISO_15765_4_CAN_11BIT_250K = 8
+    ISO_15765_4_CAN_29BIT_250K = 9
+
+
+def run_init_sequence_v2(
+    conn: SerialConnectionV2,
+    protocol: Protocol = Protocol.ISO_15765_4_CAN_11BIT_500K,
+) -> bool:
+    for cmd in ["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATAL"]:
+        conn.send_and_receive(cmd)
+        if cmd == "ATZ":
+            time.sleep(2.0)
+    conn.send_and_receive(f"ATSP{protocol.value}")
+    return True
+
+
+# =============================================================================
+# Step 3: Parser Helpers (hex, build request, clean response)
+# =============================================================================
+
+def _norm_hex(s: str, length: int = 2) -> str:
+    s = s.strip().upper().replace(" ", "")
+    s = re.sub(r"[^0-9A-F]", "", s)
+    if len(s) == 1:
+        s = "0" + s
+    return s[:length] if len(s) >= length else s.zfill(length)
+
+
+def build_request(service_mode: str, pid: str) -> str:
+    return _norm_hex(service_mode, 2) + _norm_hex(pid, 2)
+
+
+def clean_response(response: str, expected_mode: Optional[str] = None) -> str:
+    raw = response.replace("\r", "").replace("\n", "").replace(" ", "").upper()
+    raw = re.sub(r"[^0-9A-F]", "", raw)
+    if not raw:
+        return ""
+    mode = _norm_hex(expected_mode, 2) if expected_mode else "01"
+    success_byte = "4" + mode[1] if len(mode) >= 2 else "41"
+    idx = raw.find(success_byte)
+    if idx != -1:
+        return raw[idx + 2:]
+    return raw
+
+
+def parse_hex_bytes(hex_string: str) -> List[int]:
+    hex_string = re.sub(r"[^0-9A-Fa-f]", "", hex_string)
+    if len(hex_string) % 2:
+        hex_string = "0" + hex_string
+    return [int(hex_string[i : i + 2], 16) for i in range(0, len(hex_string), 2)]
+
+
+# =============================================================================
+# Step 4 (Advanced): PID Metadata & Extended Formula Library
+# =============================================================================
+
+@dataclass
+class PIDInfo:
+    pid: str
+    name: str
+    unit: str
+    category: str  # e.g. "engine", "fuel", "temperature"
+    formula: str
+    bytes_used: int
+    min_val: Optional[float] = None
+    max_val: Optional[float] = None
+
+
+def _f_a40(a: int, _b: int, _c: int, _d: int) -> float:
+    return float(a - 40)
+
+
+def _f_a_pct(a: int, _b: int, _c: int, _d: int) -> float:
+    return float(a * 100 / 255)
+
+
+def _f_ab4(a: int, b: int, _c: int, _d: int) -> float:
+    return ((a << 8) | b) / 4.0
+
+
+def _f_ab100(a: int, b: int, _c: int, _d: int) -> float:
+    return ((a << 8) | b) / 100.0
+
+
+def _f_ab001(a: int, b: int, _c: int, _d: int) -> float:
+    return ((a << 8) | b) * 0.01
+
+
+def _f_ab40(a: int, b: int, _c: int, _d: int) -> float:
+    return ((a << 8) | b) / 100.0 - 40
+
+
+def _f_ab(a: int, b: int, _c: int, _d: int) -> float:
+    return float((a << 8) | b)
+
+
+def _f_a01(a: int, _b: int, _c: int, _d: int) -> float:
+    return a * 0.1
+
+
+def _f_a001(a: int, _b: int, _c: int, _d: int) -> float:
+    return a * 0.001
+
+
+def _f_trim(a: int, _b: int, _c: int, _d: int) -> float:
+    """Short/long term fuel trim: (A-128)*100/128."""
+    return (a - 128) * 100.0 / 128.0
+
+
+# Mode 01 PID database with metadata
+PID_DATABASE: Dict[str, Tuple[Callable[..., float], PIDInfo]] = {}
+
+def _reg(pid: str, name: str, unit: str, category: str, fn: Callable[..., float], formula: str, bytes_used: int, min_v: Optional[float] = None, max_v: Optional[float] = None) -> None:
+    pid = _norm_hex(pid, 2)
+    PID_DATABASE[pid] = (fn, PIDInfo(pid=pid, name=name, unit=unit, category=category, formula=formula, bytes_used=bytes_used, min_val=min_v, max_val=max_v))
+
+_reg("04", "Calculated engine load", "%", "engine", _f_a_pct, "A*100/255", 1, 0, 100)
+_reg("05", "Engine coolant temperature", "°C", "temperature", _f_a40, "A-40", 1, -40, 215)
+_reg("06", "Short-term fuel trim bank 1", "%", "fuel", _f_trim, "(A-128)*100/128", 1)
+_reg("07", "Long-term fuel trim bank 1", "%", "fuel", _f_trim, "(A-128)*100/128", 1)
+_reg("0C", "Engine RPM", "rpm", "engine", _f_ab4, "(A*256+B)/4", 2, 0, 16383.75)
+_reg("0D", "Vehicle speed", "km/h", "speed", _f_a01, "A*0.1", 1, 0, 255)
+_reg("0F", "Intake air temperature", "°C", "temperature", _f_a40, "A-40", 1, -40, 215)
+_reg("10", "MAF flow rate", "g/s", "engine", _f_ab001, "(A*256+B)*0.01", 2, 0, 655.35)
+_reg("11", "Throttle position", "%", "engine", _f_a_pct, "A*100/255", 1, 0, 100)
+_reg("1F", "Run time since start", "s", "engine", _f_ab, "A*256+B", 2)
+_reg("21", "Distance with MIL on", "km", "diagnostic", _f_ab, "A*256+B", 2)
+_reg("2F", "Fuel tank level", "%", "fuel", _f_a_pct, "A*100/255", 1, 0, 100)
+_reg("33", "Absolute barometric pressure", "kPa", "engine", _f_ab100, "(A*256+B)/100", 2)
+_reg("42", "Control module voltage", "V", "electrical", _f_ab100, "(A*256+B)/100", 2)
+_reg("43", "Absolute load value", "kPa", "engine", _f_ab, "A*256+B", 2)
+_reg("44", "Commanded equivalence ratio", "λ", "fuel", _f_ab001, "(A*256+B)*0.01", 2)
+_reg("45", "Relative throttle position", "%", "engine", _f_a_pct, "A*100/255", 1)
+_reg("46", "Ambient air temperature", "°C", "temperature", _f_a40, "A-40", 1)
+_reg("47", "Absolute throttle position B", "%", "engine", _f_a_pct, "A*100/255", 1)
+_reg("4C", "Commanded throttle actuator", "%", "engine", _f_ab, "A*256+B", 2)
+_reg("5C", "Engine oil temperature", "°C", "temperature", _f_ab40, "(A*256+B)/100-40", 2)
+_reg("5E", "Engine fuel rate", "L/h", "fuel", _f_ab100, "(A*256+B)/100", 2)
+_reg("61", "Driver requested torque", "%", "engine", _f_a40, "A-40", 1)
+_reg("62", "Actual engine torque", "%", "engine", _f_a40, "A-40", 1)
+_reg("63", "Engine reference torque", "Nm", "engine", _f_ab, "A*256+B", 2)
+
+
+def convert_pid_value(pid: str, data_bytes: List[int]) -> Optional[float]:
+    pid = _norm_hex(pid, 2)
+    if pid not in PID_DATABASE:
+        return None
+    fn, info = PID_DATABASE[pid]
+    if len(data_bytes) < info.bytes_used:
+        return None
+    a, b = data_bytes[0], data_bytes[1] if info.bytes_used >= 2 else 0
+    c = data_bytes[2] if info.bytes_used >= 4 else 0
+    d = data_bytes[3] if info.bytes_used >= 4 else 0
+    return fn(a, b, c, d)
+
+
+def get_pid_info(pid: str) -> Optional[PIDInfo]:
+    entry = PID_DATABASE.get(_norm_hex(pid, 2))
+    return entry[1] if entry else None
+
+
+def get_pid_unit(pid: str) -> str:
+    info = get_pid_info(pid)
+    return info.unit if info else ""
+
+
+# =============================================================================
+# Step 5 (Advanced): DTC Decoder + Pending/Permanent + Descriptions
+# =============================================================================
+
+DTC_LETTER_MAP = {0: "P", 1: "C", 2: "B", 3: "U"}
+
+
+def decode_dtc_bytes(b1: int, b2: int, b3: int) -> str:
+    letter_idx = (b1 >> 4) & 0x03
+    letter = DTC_LETTER_MAP.get(letter_idx, "P")
+    return f"{letter}{(b1 & 0x0F)}{(b2 >> 4) & 0x0F}{(b2 & 0x0F)}{(b3 >> 4) & 0x0F}{(b3 & 0x0F)}"
+
+
+def parse_dtc_response(hex_string: str, skip_pid_echo: int = 2) -> List[str]:
+    bytes_list = parse_hex_bytes(hex_string)
+    dtcs: List[str] = []
+    i = skip_pid_echo
+    while i + 3 <= len(bytes_list):
+        dtcs.append(decode_dtc_bytes(bytes_list[i], bytes_list[i + 1], bytes_list[i + 2]))
+        i += 3
+    return dtcs
+
+
+# Common DTC descriptions (subset; can be extended from external DB)
+DTC_DESCRIPTIONS: Dict[str, str] = {
+    "P0101": "MAF circuit range/performance",
+    "P0102": "MAF circuit low input",
+    "P0103": "MAF circuit high input",
+    "P0112": "IAT sensor circuit low",
+    "P0113": "IAT sensor circuit high",
+    "P0117": "ECT sensor circuit low",
+    "P0118": "ECT sensor circuit high",
+    "P0128": "Coolant thermostat",
+    "P0171": "System too lean (bank 1)",
+    "P0172": "System too rich (bank 1)",
+    "P0300": "Random/multiple cylinder misfire",
+    "P0420": "Catalyst system efficiency (bank 1)",
+    "P0430": "Catalyst system efficiency (bank 2)",
+    "P0500": "Vehicle speed sensor",
+    "P0505": "IAC system",
+    "P0700": "Transmission control system (MIL request)",
+    "U0100": "Lost communication with ECM",
+    "U0121": "Lost communication with ABS",
+}
+
+
+def get_dtc_description(dtc: str) -> str:
+    return DTC_DESCRIPTIONS.get(dtc.upper(), "")
+
+
+# =============================================================================
+# Mode 09 – VIN, Calibration ID (string PIDs)
+# =============================================================================
+
+def parse_mode09_string_response(hex_payload: str) -> str:
+    """Decode ASCII from Mode 09 multi-byte response (e.g. VIN, CALID)."""
+    bytes_list = parse_hex_bytes(hex_payload)
+    # First 2 bytes often echo PID; rest is ASCII
+    if len(bytes_list) <= 2:
+        return ""
+    ascii_bytes = bytes_list[2:]
+    try:
+        return bytes(ascii_bytes).decode("ascii", errors="replace").strip()
+    except Exception:
+        return ""
+
+
+# =============================================================================
+# Step 6 (Advanced): OBD2SystemV2 – Discovery, Readiness, VIN, Streamer
+# =============================================================================
+
+@dataclass
+class LivePIDValue:
+    pid: str
+    value: Optional[float]
+    unit: str
+    raw_hex: str
+    name: str = ""
+    category: str = ""
+
+
+# Supported PIDs: request 0100, 0120, 0140, 0160 and parse bitmask
+def _parse_supported_pids_mask(hex_string: str) -> List[str]:
+    """Parse 4-byte mask (32 bits) into list of supported PID numbers (01-20, 21-40, etc.)."""
+    bytes_list = parse_hex_bytes(hex_string)
+    if len(bytes_list) < 4:
+        return []
+    # First 2 bytes = PID echo; next 4 = mask
+    if len(bytes_list) >= 6:
+        bytes_list = bytes_list[2:6]
+    elif len(bytes_list) == 4:
+        bytes_list = bytes_list[:4]
+    pids: List[str] = []
+    base = 0  # caller passes offset
+    for i, b in enumerate(bytes_list[:4]):
+        base = 1 + i * 32
+        for bit in range(8):
+            if (b >> (7 - bit)) & 1:
+                pid = base + bit
+                pids.append(f"{pid:02X}")
+    return pids
+
+
+def discover_supported_pids(conn: "SerialConnectionV2", mode: str = "01") -> List[str]:
+    """Query 0100, 0120, 0140, 0160 and aggregate supported PIDs for Mode 01."""
+    collected: List[str] = []
+    bases = [("00", 1), ("20", 0x21), ("40", 0x41), ("60", 0x61)]
+    for pid_hex, base in bases:
+        req = build_request(mode, pid_hex)
+        raw = conn.send_and_receive(req)
+        cleaned = clean_response(raw, expected_mode=mode)
+        if not cleaned:
+            continue
+        bytes_list = parse_hex_bytes(cleaned)
+        if len(bytes_list) < 6:
+            continue
+        mask_bytes = bytes_list[2:6]
+        for bi, b in enumerate(mask_bytes):
+            for bit in range(8):
+                if (b >> (7 - bit)) & 1:
+                    p = base + bi * 8 + bit
+                    collected.append(f"{p:02X}")
+    return sorted(set(collected))
+
+
+# Readiness (Mode 01 PID 01) – 4 bytes: A and B are readiness bits
+@dataclass
+class ReadinessStatus:
+    mil_on: bool
+    dtc_count: int
+    components_ready: bool
+    fuel_system_ready: bool
+    raw_hex: str
+
+
+def parse_readiness(hex_payload: str) -> Optional[ReadinessStatus]:
+    bytes_list = parse_hex_bytes(hex_payload)
+    if len(bytes_list) < 4:
+        return None
+    # Skip PID echo if present
+    if len(bytes_list) >= 6:
+        bytes_list = bytes_list[2:6]
+    a, b = bytes_list[0], bytes_list[1]
+    mil = (a & 0x80) != 0
+    dtc_count = a & 0x7F
+    comp_ready = (b & 0x01) != 0
+    fuel_ready = (b & 0x02) != 0
+    return ReadinessStatus(mil_on=mil, dtc_count=dtc_count, components_ready=comp_ready, fuel_system_ready=fuel_ready, raw_hex=hex_payload)
+
+
+# -----------------------------------------------------------------------------
+# Optional software simulator (no hardware)
+# -----------------------------------------------------------------------------
+
+class OBD2Simulator:
+    """Simulates ELM327 responses for testing without hardware."""
+
+    def __init__(self) -> None:
+        self._rpm = 850
+        self._speed = 0
+        self._throttle = 0
+        self._coolant = 90
+        self._intake = 25
+        self._fuel = 65
+
+    def send_and_receive(self, command: str, **kwargs: Any) -> str:
+        cmd = command.strip().upper().replace(" ", "")
+        if cmd == "ATZ":
+            return "ELM327 v1.5"
+        if cmd in ("ATE0", "ATL0", "ATS0", "ATH0", "ATAL"):
+            return "OK"
+        if cmd.startswith("ATSP"):
+            return "OK"
+        if cmd == "ATI":
+            return "ELM327 v2.1"
+        if cmd == "010C":
+            self._rpm = min(6500, self._rpm + 10)
+            val = int(self._rpm * 4)
+            return f"410C{val >> 8:02X}{val & 0xFF:02X}"
+        if cmd == "010D":
+            self._speed = min(180, self._speed + 1)
+            return f"410D{int(self._speed * 10):02X}"
+        if cmd == "0105":
+            return f"4105{self._coolant + 40:02X}"
+        if cmd == "010F":
+            return f"410F{self._intake + 40:02X}"
+        if cmd == "0111":
+            return f"4111{int(self._throttle * 2.55):02X}"
+        if cmd == "012F":
+            return f"412F{int(self._fuel * 2.55):02X}"
+        if cmd == "0100":
+            return "4100BE3FA813"
+        if cmd == "0101":
+            return "410100000000"
+        if cmd == "0300":
+            return "4300"
+        if cmd == "04":
+            return "44"
+        if cmd == "0902":
+            return "490201313233343536373839303132333435"
+        return "NO DATA"
+
+
+# -----------------------------------------------------------------------------
+# Session logger (optional)
+# -----------------------------------------------------------------------------
+
+class SessionLogger:
+    def __init__(self, max_entries: int = 1000) -> None:
+        self._entries: deque = deque(maxlen=max_entries)
+
+    def log(self, direction: str, payload: str) -> None:
+        self._entries.append((time.time(), direction, payload))
+
+    def get_recent(self, n: int = 50) -> List[Tuple[float, str, str]]:
+        return list(self._entries)[-n:]
+
+
+# -----------------------------------------------------------------------------
+# Main advanced class: OBD2SystemV2
+# -----------------------------------------------------------------------------
+
+class OBD2SystemV2:
+    """
+    Advanced OBD-2 interface: discovery, readiness, VIN, pending/permanent DTCs,
+    freeze frame, buffered streamer, optional simulator and session logging.
+    """
+
+    def __init__(
+        self,
+        port: Optional[str] = None,
+        baudrate: Optional[int] = None,
+        timeout_sec: float = 5.0,
+        protocol: Protocol = Protocol.ISO_15765_4_CAN_11BIT_500K,
+        auto_baud: bool = True,
+        use_simulator: bool = False,
+        session_log: bool = False,
+    ) -> None:
+        self._use_simulator = use_simulator
+        if use_simulator:
+            self._conn = OBD2Simulator()
+            self._serial_conn = None
+        else:
+            self._serial_conn = SerialConnectionV2(
+                port=port,
+                baudrate=baudrate,
+                timeout_sec=timeout_sec,
+                auto_baud=auto_baud,
+            )
+            self._conn = self._serial_conn
+        self._protocol = protocol
+        self._initialized = False
+        self._session_log = SessionLogger() if session_log else None
+
+    def _send_recv(self, command: str, timeout_override: Optional[float] = None) -> str:
+        if self._use_simulator:
+            r = self._conn.send_and_receive(command)
+        else:
+            r = self._conn.send_and_receive(command, timeout_override=timeout_override)
+        if self._session_log:
+            self._session_log.log("TX", command)
+            self._session_log.log("RX", r)
+        return r
+
+    def connect(self, port: Optional[str] = None) -> bool:
+        if self._use_simulator:
+            self._initialized = True
+            return True
+        if not self._serial_conn.connect(port=port):
+            return False
+        self._initialized = run_init_sequence_v2(self._serial_conn, self._protocol)
+        return self._initialized
+
+    def disconnect(self) -> None:
+        if self._serial_conn:
+            self._serial_conn.disconnect()
+        self._initialized = False
+
+    @property
+    def is_connected(self) -> bool:
+        if self._use_simulator:
+            return self._initialized
+        return self._serial_conn is not None and self._serial_conn.is_connected
+
+    def health_check(self) -> bool:
+        if self._use_simulator:
+            return True
+        return self._serial_conn.health_check() if self._serial_conn else False
+
+    def request_pid(self, service_mode: str, pid: str) -> str:
+        req = build_request(service_mode, pid)
+        resp = self._send_recv(req)
+        return clean_response(resp, expected_mode=service_mode)
+
+    def get_pid_value(self, service_mode: str, pid: str) -> LivePIDValue:
+        hex_payload = self.request_pid(service_mode, pid)
+        info = get_pid_info(pid)
+        name = info.name if info else ""
+        category = info.category if info else ""
+        unit = info.unit if info else ""
+        if not hex_payload:
+            return LivePIDValue(pid=pid, value=None, unit=unit, raw_hex="", name=name, category=category)
+        data_bytes = parse_hex_bytes(hex_payload)
+        if len(data_bytes) > 1:
+            data_bytes = data_bytes[1:]
+        value = convert_pid_value(pid, data_bytes)
+        return LivePIDValue(pid=pid, value=value, unit=unit, raw_hex=hex_payload, name=name, category=category)
+
+    def get_supported_pids(self, mode: str = "01") -> List[str]:
+        if self._use_simulator:
+            return ["04", "05", "0C", "0D", "0F", "11", "2F"]
+        return discover_supported_pids(self._serial_conn, mode=mode)
+
+    def get_readiness(self) -> Optional[ReadinessStatus]:
+        raw = self.request_pid("01", "01")
+        return parse_readiness(raw)
+
+    def get_vin(self) -> str:
+        raw = self.request_pid("09", "02")
+        return parse_mode09_string_response(raw)
+
+    def get_calibration_id(self) -> str:
+        raw = self.request_pid("09", "04")
+        return parse_mode09_string_response(raw)
+
+    def get_trouble_codes(self) -> List[str]:
+        raw = self._send_recv("0300")
+        cleaned = clean_response(raw, expected_mode="03")
+        return parse_dtc_response(cleaned)
+
+    def get_pending_dtcs(self) -> List[str]:
+        raw = self._send_recv("0700")
+        cleaned = clean_response(raw, expected_mode="07")
+        return parse_dtc_response(cleaned)
+
+    def get_permanent_dtcs(self) -> List[str]:
+        raw = self._send_recv("0A00")
+        cleaned = clean_response(raw, expected_mode="0A")
+        return parse_dtc_response(cleaned)
+
+    def get_dtc_with_descriptions(self) -> List[Tuple[str, str]]:
+        codes = self.get_trouble_codes()
+        return [(c, get_dtc_description(c)) for c in codes]
+
+    def clear_trouble_codes(self, confirm: bool = False) -> bool:
+        if not confirm:
+            return False
+        resp = self._send_recv("04")
+        cleaned = clean_response(resp, expected_mode="04")
+        return "44" in cleaned or "OK" in resp.upper()
+
+    def get_freeze_frame(self, frame_number: int = 0) -> Dict[str, Any]:
+        """Request freeze frame data (Mode 02). Frame 0 = first frame."""
+        pid_ff = f"{frame_number:02X}"
+        raw = self.request_pid("02", pid_ff)
+        # Simplified: return raw hex; full decode would parse supported PIDs in frame
+        return {"frame": frame_number, "raw_hex": raw}
+
+    def stream_live_data(
+        self,
+        pids: Optional[List[Tuple[str, str]]] = None,
+        interval_sec: float = 0.3,
+        callback: Optional[Callable[[LivePIDValue], None]] = None,
+        stop_event: Optional[threading.Event] = None,
+        buffer_size: int = 0,
+    ) -> Iterator[LivePIDValue]:
+        pids = pids or [("01", "0C"), ("01", "0D"), ("01", "05"), ("01", "11"), ("01", "2F")]
+        event = stop_event or threading.Event()
+        buffer: deque = deque(maxlen=buffer_size) if buffer_size > 0 else None
+        while not event.is_set():
+            for mode, pid in pids:
+                if event.is_set():
+                    return
+                try:
+                    result = self.get_pid_value(mode, pid)
+                    if buffer is not None:
+                        buffer.append(result)
+                    if callback:
+                        callback(result)
+                    yield result
+                except Exception:
+                    yield LivePIDValue(pid=pid, value=None, unit=get_pid_unit(pid), raw_hex="", name="", category="")
+            event.wait(interval_sec)
+
+    def start_background_stream(
+        self,
+        callback: Callable[[LivePIDValue], None],
+        pids: Optional[List[Tuple[str, str]]] = None,
+        interval_sec: float = 0.3,
+    ) -> threading.Event:
+        stop_event = threading.Event()
+        def run() -> None:
+            for _ in self.stream_live_data(pids, interval_sec, callback, stop_event):
+                pass
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return stop_event
+
+    def get_session_log(self, last_n: int = 50) -> List[Tuple[float, str, str]]:
+        if not self._session_log:
+            return []
+        return self._session_log.get_recent(last_n)
+
+
+# -----------------------------------------------------------------------------
+# Convenience & defaults
+# -----------------------------------------------------------------------------
+
+DEFAULT_LIVE_PIDS: List[Tuple[str, str]] = [
+    ("01", "05"),
+    ("01", "0C"),
+    ("01", "0D"),
+    ("01", "0F"),
+    ("01", "11"),
+    ("01", "2F"),
+]
+
+
+def quick_connect_v2(
+    port: Optional[str] = None,
+    use_simulator: bool = False,
+) -> Optional[OBD2SystemV2]:
+    obd = OBD2SystemV2(port=port, use_simulator=use_simulator)
+    if obd.connect(port=port):
+        return obd
+    return None
+
+
+obd = OBD2SystemV2(port="COM3", auto_baud=True, session_log=True)
+obd.connect()
+print("Supported PIDs:", obd.get_supported_pids())
+print("Readiness:", obd.get_readiness())
+print("VIN:", obd.get_vin())
+for code, desc in obd.get_dtc_with_descriptions():
+    print(f"  {code}: {desc}")
+# Or simulator (no hardware)
+obd = OBD2SystemV2(use_simulator=True)
+obd.connect()
+r = obd.get_pid_value("01", "0C")
+print(f"{r.name}: {r.value} {r.unit}")
